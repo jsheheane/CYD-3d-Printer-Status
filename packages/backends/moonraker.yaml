@@ -23,230 +23,109 @@ substitutions:
   pause_entity: button.${entity_prefix}_pause_print
   resume_entity: button.${entity_prefix}_resume_print
   stop_entity: button.${entity_prefix}_cancel_print
+  cover_url: "${moonraker_url}/server/files/gcodes/"
+  chamber_entity: "sensor.${entity_prefix}_${'cavity_temp' if four_tools else 'chamber_temp'}"
+  elapsed_minutes: id(minutes_printed).state
+  detail_time: Print time
+  detail_value: elapsed
+  detail_temp: Chamber
+  detail_temperature: 'num(id(chamber).state) + "°C"'
 
-
-globals:
-
-  # True once a real print thumbnail URL has been set.
-  # Prevents fetching before Moonraker reports a filename.
-  - id: thumbnail_url_set
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-
-
-# =========================================================
-# ONLINE PRINT THUMBNAIL
-# =========================================================
-
-image:
-  - platform: online_image
-    id: thumbnail_image
-
-    # Placeholder only. Never downloaded: online_image does
-    # not fetch on its own (update_interval defaults to
-    # never), and the first fetch happens after set_url.
-    url: "${moonraker_url}/server/files/gcodes/"
-
-    format: PNG
-    type: RGB565
-
-    on_download_finished:
-      then:
-        - logger.log:
-            level: INFO
-            tag: thumbnail
-            format: "Thumbnail download succeeded"
-
-        - lambda: |-
-            id(thumbnail_ready) = true;
-
-        - lvgl.image.update:
-            id: thumbnail_widget
-            src: thumbnail_image
-
-        - if:
-            condition:
-              lambda: |-
-                const std::string &s = id(printer_state).state;
-                return s == "printing" || s == "paused";
-
-            then:
-              - lvgl.widget.show:
-                  id: thumbnail_widget
-
-    on_error:
-      then:
-        - logger.log:
-            level: ERROR
-            tag: thumbnail
-            format: "Thumbnail download FAILED"
-
-
-# =========================================================
-# HOME ASSISTANT TEXT SENSORS
-# =========================================================
+packages:
+  extra_nozzles: !include
+    file: extra-tools.yaml
+    condition: ${four_tools | default(false)}
 
 text_sensor:
-
-  # -------------------------------------------------------
-  # CURRENT PRINT STATE -> CANONICAL STATE
-  # -------------------------------------------------------
-
   - platform: homeassistant
-    id: moonraker_print_state
     entity_id: ${state_entity}
-
+    id: print_state
     on_value:
       then:
-
-        - text_sensor.template.publish:
-            id: printer_state
-            state: !lambda |-
-              if (x == "standby")
-                return std::string("ready");
-
-              if (x == "preparing" || x == "starting")
-                return std::string("preparing");
-
-              if (x.empty() || x == "unknown" || x == "unavailable")
-                return std::string("unknown");
-
-              // printing, paused, complete, cancelled, error
-              return x;
-
-        # Free the thumbnail buffer while not printing. If the
-        # same file is printed again the filename sensor does
-        # not change, so re-fetch the existing URL when a
-        # print becomes active without a ready thumbnail.
-
-        - if:
-            condition:
-              lambda: |-
-                return x == "printing" || x == "paused";
-
-            then:
-              - if:
-                  condition:
-                    lambda: |-
-                      return !id(thumbnail_ready) && id(thumbnail_url_set);
-
-                  then:
-                    - component.update: thumbnail_image
-
-            else:
-              - lambda: |-
-                  id(thumbnail_ready) = false;
-
-              - online_image.release:
-                  id: thumbnail_image
-
-
-  # -------------------------------------------------------
-  # CURRENT GCODE FILENAME -> THUMBNAIL URL
-  # -------------------------------------------------------
-
+        - lambda: id(state_fresh) = true;
+        - script.execute: sync_state
   - platform: homeassistant
-    id: moonraker_filename
     entity_id: ${filename_entity}
-
+    id: print_file
     on_value:
       then:
+        - lambda: |-
+            // Never leave a control page armed when the job changes.
+            if (id(view_mode) >= 4) { id(view_mode) = 0; id(pending_action) = 0; }
+            id(hold_start) = 0;
+        - script.execute: fetch_cover
+        - script.execute: redraw
 
-        - if:
-            condition:
-              lambda: |-
-                return !x.empty() &&
-                       x != "unknown" &&
-                       x != "unavailable";
+  - platform: homeassistant
+    id: target_units
+    entity_id: number.${entity_prefix}_bed_target
+    attribute: unit_of_measurement
 
-            then:
-
-              # The previous image belongs to the old job.
-              - lambda: |-
-                  id(thumbnail_ready) = false;
-                  id(thumbnail_url_set) = true;
-
-              - lvgl.widget.hide:
-                  id: thumbnail_widget
-
-              - online_image.set_url:
-                  id: thumbnail_image
-
-                  url: !lambda |-
-                    std::string path = x;
-
-                    std::string dir = "";
-                    std::string file = path;
-
-                    size_t slash = path.rfind('/');
-
-                    if (slash != std::string::npos) {
-                      dir = path.substr(0, slash + 1);
-                      file = path.substr(slash + 1);
-                    }
-
-                    size_t ext = file.rfind(".gcode");
-
-                    if (ext != std::string::npos) {
-                      file.erase(ext);
-                    }
-
-                    // Percent-encode so names with spaces or
-                    // other special characters form a valid
-                    // URL. Unreserved characters and '/' are
-                    // kept, so plain names are unchanged.
-                    auto encode = [](const std::string &in) {
-                      static const char hex[] = "0123456789ABCDEF";
-                      std::string out;
-
-                      for (unsigned char c : in) {
-                        if (isalnum(c) || c == '-' || c == '_' ||
-                            c == '.' || c == '~' || c == '/') {
-                          out += (char) c;
-                        } else {
-                          out += '%';
-                          out += hex[c >> 4];
-                          out += hex[c & 0x0F];
-                        }
-                      }
-
-                      return out;
-                    };
-
-                    return
-                      std::string("${moonraker_url}/server/files/gcodes/") +
-                      encode(dir) +
-                      ".thumbs/" +
-                      encode(file) +
-                      "-${thumb_size}.png";
-
-
-# =========================================================
-# HOME ASSISTANT NUMERIC SENSORS
-# =========================================================
-
+# Normalize Moonraker hours to minutes.
 sensor:
-
   - platform: homeassistant
-    id: moonraker_progress
+    id: progress_pct
     entity_id: ${progress_entity}
-
-    on_value:
-      then:
-        - script.execute:
-            id: ui_set_progress
-            value: !lambda 'return x;'
-
-
-  # Moonraker integration reports this in hours.
-
   - platform: homeassistant
-    id: moonraker_time_left
+    id: remaining_minutes
     entity_id: ${time_left_entity}
+    filters:
+      - multiply: 60
+  - platform: homeassistant
+    id: minutes_printed
+    entity_id: sensor.${entity_prefix}_print_duration
+  - platform: homeassistant
+    id: layer_no
+    entity_id: sensor.${entity_prefix}_current_layer
+  - platform: homeassistant
+    id: layer_total
+    entity_id: sensor.${entity_prefix}_total_layer
+  - platform: homeassistant
+    id: chamber
+    entity_id: ${chamber_entity}
+  - platform: homeassistant
+    id: bed_actual
+    entity_id: sensor.${entity_prefix}_bed_temperature
+  - platform: homeassistant
+    id: bed_target
+    entity_id: number.${entity_prefix}_bed_target
+  - platform: homeassistant
+    id: t0_actual
+    entity_id: sensor.${entity_prefix}_extruder_temperature
+  - platform: homeassistant
+    id: t0_target
+    entity_id: number.${entity_prefix}_extruder_target
 
-    on_value:
-      then:
-        - script.execute:
-            id: ui_set_time_left
-            minutes: !lambda 'return x * 60.0f;'
+script:
+  - id: fetch_cover
+    mode: restart
+    then:
+      - lambda: |-
+          id(thumb_ready) = false;
+          lv_obj_set_hidden(id(cover), true);
+          id(thumbnail).release();
+      - delay: 800ms
+      - lambda: |-
+          const auto &status = id(print_state).state;
+          if (!id(state_fresh) || (status != "printing" && status != "paused")) return;
+          std::string path = id(print_file).state;
+          if (path.empty() || path == "unknown" || path == "unavailable") return;
+          // Keep subdirectories. Escape spaces, #, non-ASCII bytes, etc.
+          const auto start = path.rfind('/') + 1;
+          if (start >= path.size()) return;
+          if (path.size() >= 6 && path.compare(path.size()-6, 6, ".gcode") == 0)
+            path.resize(path.size()-6);
+          if (start >= path.size()) return;
+          path.insert(start, ".thumbs/");
+          std::string url = "${moonraker_url}/server/files/gcodes/";
+          const char *digits = "0123456789ABCDEF";
+          for (unsigned char ch : path) {
+            if (isalnum(ch) || strchr("-._~/", ch)) url += char(ch);
+            else {
+              url += '%';
+              url += digits[ch >> 4];
+              url += digits[ch & 15];
+            }
+          }
+          id(thumbnail).set_url(url + "-${thumb_size}.png");
+          id(thumbnail).update();

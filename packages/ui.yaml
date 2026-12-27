@@ -1,1168 +1,731 @@
-# =========================================================
-# UI
-#
-# Fonts, local state, backlight policy, LVGL pages.
-#
-# Everything here is driven by the canonical printer model.
-# A backend package feeds it:
-#
-#   printer_state      text_sensor.template.publish with one of:
-#                      printing, paused, preparing, complete,
-#                      cancelled, error, ready, offline, unknown
-#                      (any other string is shown as-is)
-#
-#   ui_set_progress    script, parameter value: 0-100
-#   ui_set_time_left   script, parameter minutes
-#
-#   thumbnail_image    online_image id
-#   thumbnail_ready    set true once the current job's image
-#                      has downloaded, false when it is stale
-#
-#   ${pause_entity}, ${resume_entity}, ${stop_entity}
-#                      HA button entities
-#
-# Required substitutions (set in the device file):
-#   printer_title
-# =========================================================
+# Shared 320x240 display. The backend supplies job data, buttons and cover art.
+substitutions:
+  enable_controls: "true"
+  four_tools: false
+  targets_in_fahrenheit: auto
 
+time:
+  - platform: homeassistant
+    id: ha_clock
 
 font:
-
   - file: "gfonts://Roboto"
-    id: font_small
+    id: small_text
     size: 14
+    bpp: 2
+    glyphs: &latin " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~°"
+  - file: "gfonts://Roboto@700"
+    id: normal_text
+    size: 16
+    bpp: 2
+    glyphs: *latin
+  - file: "gfonts://Roboto@700"
+    id: heading
+    size: 23
+    bpp: 2
+    glyphs: " !%+-./0123456789:<>?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+  - file: "gfonts://Roboto@700"
+    id: time_digits
+    size: 45
+    bpp: 2
+    glyphs: " 0123456789-hm<"
+  - file: "gfonts://Roboto@700"
+    id: large_digits
+    size: 84
+    bpp: 2
+    glyphs: "0123456789%-"
 
-  - file: "gfonts://Roboto"
-    id: font_medium
-    size: 20
-
-  - file: "gfonts://Roboto"
-    id: font_large
-    size: 28
-
-
-# =========================================================
-# LOCAL STATE
-# =========================================================
-
+# View: 0 overview, 1 distance, 2 job, 3 temperatures, 4 controls,
+# 5 waiting for state confirmation, 6 no confirmation.
 globals:
-
-  # The printer may keep reporting "complete" after the
-  # finished object has physically been removed. This lets
-  # the user acknowledge that removal locally.
-  - id: print_removed_acknowledged
-    type: bool
-    restore_value: yes
-    initial_value: 'false'
-
-  # Tracks whether printer state, rather than a temporary
-  # touch wake, requires the backlight to remain at 100%.
-  - id: printer_backlight_active
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-
-  # Prevents restarting the six-hour hold for the same job
-  # when Home Assistant republishes a finished state.
-  # Resets when a new print becomes active.
-  - id: post_print_hold_latched
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-
-  # Thumbnail stays hidden until the current job's image
-  # has successfully downloaded. Set by the backend.
-  - id: thumbnail_ready
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-
-
-# =========================================================
-# CANONICAL PRINTER STATE
-# =========================================================
-
-text_sensor:
-
-  - platform: template
-    id: printer_state
-    update_interval: never
-
-    on_value:
-      then:
-        - script.execute: update_printer_ui
-
-
-# =========================================================
-# TOUCH WAKE
-#
-# Any touch wakes an inactive display to 100%.
-# Repeated touches restart the 15-minute wake timer.
-# =========================================================
+  - id: extra_tools
+    type: float[6]
+    initial_value: '{NAN, NAN, NAN, NAN, NAN, NAN}'
+  - {id: view_mode, type: int, initial_value: '0'}
+  - {id: pending_action, type: int, initial_value: '0'}
+  - {id: state_fresh, type: bool, initial_value: 'false'}
+  - {id: thumb_ready, type: bool, initial_value: 'false'}
+  - {id: wake_only, type: bool, initial_value: 'false'}
+  - {id: full_light, type: bool, initial_value: 'false'}
+  - {id: hold_start, type: uint32_t, initial_value: '0'}
+  - {id: finish_ms, type: uint32_t, initial_value: '0'}
+  - {id: finish_kind, type: int, restore_value: yes, initial_value: '0'}
+  - {id: removed_ack, type: bool, restore_value: yes, initial_value: 'false'}
 
 touchscreen:
-
   - id: !extend cyd_touch
-
     on_touch:
       then:
-        - light.turn_on:
-            id: backlight
-            brightness: 100%
-
+        - lambda: |-
+            id(wake_only) = !id(backlight).remote_values.is_on() ||
+                            id(backlight).remote_values.get_brightness() < 0.5f;
+        - light.turn_on: {id: backlight, brightness: 100%, transition_length: 0s}
         - if:
             condition:
-              lambda: |-
-                return !id(printer_backlight_active);
-
+              lambda: return !id(full_light);
             then:
-              - script.execute: touch_wake_timeout
+              - script.execute: wake_timer
 
+# Smaller than the source PNG to leave room for the ring on a non-PSRAM CYD.
+image:
+  - platform: online_image
+    id: thumbnail
+    url: "${cover_url}"
+    format: PNG
+    type: RGB565
+    resize: 70x70
+    update_interval: never
+    on_download_finished:
+      then:
+        - lvgl.image.update: {id: cover, src: thumbnail}
+        - lambda: id(thumb_ready) = true;
+        - script.execute: redraw
+    on_error:
+      then:
+        - lambda: id(thumb_ready) = false;
+        - script.execute: redraw
 
-# =========================================================
-# SCRIPTS
-# =========================================================
+# Disarm immediately if Home Assistant drops the state subscription.
+api:
+  on_client_disconnected:
+    - lambda: |-
+        if (id(state_fresh) && !api::global_api_server->is_connected(true)) {
+          id(state_fresh) = false;
+          id(sync_state).execute();
+        }
+
+interval:
+  - interval: 1s
+    then:
+      - script.execute: redraw
 
 script:
-
-  # -------------------------------------------------------
-  # CANCELLED -> READY
-  #
-  # Printers can remain in a cancelled state indefinitely.
-  # After 30 minutes, locally display Printer Ready.
-  # -------------------------------------------------------
-
-  - id: cancelled_status_timeout
+  - id: wake_timer
     mode: restart
-
-    then:
-      - delay: 30min
-
-      - if:
-          condition:
-            lambda: |-
-              return id(printer_state).state == "cancelled";
-
-          then:
-            - lvgl.label.update:
-                id: printer_state_label
-                text: "Printer Ready"
-                text_color: 0x00D000
-
-
-  # -------------------------------------------------------
-  # CONTROL PAGE INACTIVITY TIMEOUT
-  # -------------------------------------------------------
-
-  - id: control_page_timeout
-    mode: restart
-
-    then:
-      - delay: 2min
-
-      - lvgl.page.show:
-          id: main_page
-          animation: MOVE_RIGHT
-          time: 200ms
-
-
-  # -------------------------------------------------------
-  # RETURN AFTER CONTROL ACTION
-  # -------------------------------------------------------
-
-  - id: control_action_return
-    mode: restart
-
-    then:
-      - script.stop: control_page_timeout
-
-      - delay: 1s
-
-      - lvgl.page.show:
-          id: main_page
-          animation: MOVE_RIGHT
-          time: 200ms
-
-
-  # -------------------------------------------------------
-  # TOUCH WAKE TIMEOUT
-  #
-  # Used only while the printer is otherwise inactive.
-  # Every touch restarts this 15-minute sliding timeout.
-  # -------------------------------------------------------
-
-  - id: touch_wake_timeout
-    mode: restart
-
     then:
       - delay: 15min
-
       - if:
           condition:
-            lambda: |-
-              return !id(printer_backlight_active);
-
+            lambda: return !id(full_light);
           then:
-            - light.turn_on:
-                id: backlight
-                brightness: 25%
+            - light.turn_on: {id: backlight, brightness: 25%}
 
-
-  # -------------------------------------------------------
-  # SIX-HOUR POST-PRINT BACKLIGHT HOLD
-  #
-  # Complete/cancelled starts this once per job. It
-  # deliberately continues through ready/idle transitions.
-  # -------------------------------------------------------
-
-  - id: post_print_backlight_hold
+  - id: finish_timer
     mode: restart
-
     then:
       - delay: 6h
+      - lambda: id(full_light) = false;
+      - light.turn_on: {id: backlight, brightness: 25%}
 
-      - lambda: |-
-          id(printer_backlight_active) = false;
-
-      # If a recent touch is keeping the display awake,
-      # let the 15-minute wake timer control when it dims.
-      - if:
-          condition:
-            not:
-              script.is_running: touch_wake_timeout
-
-          then:
-            - light.turn_on:
-                id: backlight
-                brightness: 25%
-
-
-  # -------------------------------------------------------
-  # BACKLIGHT HELPERS
-  # -------------------------------------------------------
-
-  - id: backlight_full
-    then:
-      - lambda: |-
-          id(printer_backlight_active) = true;
-
-      - light.turn_on:
-          id: backlight
-          brightness: 100%
-
-
-  # Inactive. Do not immediately dim if a recent touch is
-  # currently keeping the display awake.
-  - id: backlight_inactive
-    then:
-      - lambda: |-
-          id(printer_backlight_active) = false;
-
-      - if:
-          condition:
-            not:
-              script.is_running: touch_wake_timeout
-
-          then:
-            - light.turn_on:
-                id: backlight
-                brightness: 25%
-
-
-  # -------------------------------------------------------
-  # UPDATE BACKLIGHT FROM PRINTER STATE
-  #
-  # 100% while printing, paused or preparing.
-  # 100% while the printer reports an error.
-  # 100% for 6 hours after complete/cancelled.
-  # 25% otherwise.
-  # -------------------------------------------------------
-
-  - id: update_backlight_state
+  - id: acknowledge
     mode: restart
-
     then:
-
       - if:
           condition:
             lambda: |-
-              const std::string &s = id(printer_state).state;
-
-              return
-                s == "printing" ||
-                s == "paused" ||
-                s == "preparing";
-
+              return !id(wake_only) && id(state_fresh) && id(finish_kind) != 0 &&
+                     (id(print_state).state == "complete" || id(print_state).state == "cancelled" ||
+                      id(print_state).state == "standby" || id(print_state).state == "idle" || id(print_state).state == "ready");
           then:
-            - script.stop: post_print_backlight_hold
-            - script.stop: touch_wake_timeout
-
-            # A new active print resets the post-print latch.
+            - script.stop: finish_timer
+            - script.stop: wake_timer
             - lambda: |-
-                id(post_print_hold_latched) = false;
-
-            - script.execute: backlight_full
-
-          else:
-
+                id(removed_ack) = true;
+                id(full_light) = false;
+            - script.execute: redraw
+            - delay: 30s
             - if:
                 condition:
-                  lambda: |-
-                    const std::string &s = id(printer_state).state;
-
-                    return
-                      s == "complete" ||
-                      s == "cancelled";
-
+                  lambda: return !id(full_light) && !id(wake_timer).is_running();
                 then:
+                  - light.turn_on: {id: backlight, brightness: 25%}
 
-                  - if:
-                      condition:
-                        lambda: |-
-                          return !id(post_print_hold_latched);
-
-                      # First observation of this finished job.
-                      then:
-                        - script.stop: touch_wake_timeout
-
-                        - lambda: |-
-                            id(post_print_hold_latched) = true;
-
-                        - script.execute: backlight_full
-
-                        - script.execute: post_print_backlight_hold
-
-                      # Already processed. Stay at 100% while the
-                      # hold runs, inactive once it has expired.
-                      else:
-                        - if:
-                            condition:
-                              script.is_running: post_print_backlight_hold
-
-                            then:
-                              - script.execute: backlight_full
-
-                            else:
-                              - script.execute: backlight_inactive
-
-                else:
-
-                  - if:
-                      condition:
-                        lambda: |-
-                          return id(printer_state).state == "error";
-
-                      # A real error ends any hold and stays at
-                      # 100% so it is noticed. Leaving the error
-                      # state falls through to the rules below.
-                      then:
-                        - script.stop: post_print_backlight_hold
-                        - script.stop: touch_wake_timeout
-
-                        - lambda: |-
-                            id(post_print_hold_latched) = false;
-
-                        - script.execute: backlight_full
-
-                      # Ready / idle / offline / unknown. Preserve
-                      # a running six-hour hold.
-                      else:
-                        - if:
-                            condition:
-                              script.is_running: post_print_backlight_hold
-
-                            then:
-                              - script.stop: touch_wake_timeout
-                              - script.execute: backlight_full
-
-                            else:
-                              - script.execute: backlight_inactive
-
-
-  # -------------------------------------------------------
-  # UPDATE PRINTER UI
-  # -------------------------------------------------------
-
-  - id: update_printer_ui
+  - id: sync_state
     mode: restart
-
     then:
-
-      - script.execute: update_backlight_state
-
-      # Reset the print-removed acknowledgement only when a
-      # new print becomes active. A brief unknown/offline
-      # blip (Home Assistant restart, integration reload)
-      # must not bring back "Print Complete".
+      - lambda: |-
+          const std::string s = id(state_fresh) ? id(print_state).state : "unknown";
+          const bool active = s == "printing" || s == "paused";
+          const bool preparing = s == "preparing" || s == "starting";
+          const bool done = s == "complete" || s == "cancelled";
+          static std::string previous;
+          if (s == previous) return;
+          const bool was_active = previous == "printing" || previous == "paused";
+          previous = s;
+          if (active != was_active) id(fetch_cover).execute();
+          // A command is confirmed only by the matching printer state.
+          const int cmd = id(pending_action);
+          if (cmd && ((cmd == 1 && s == "paused") || (cmd == 2 && s == "printing") ||
+                      (cmd == 3 && s == "cancelled"))) {
+            id(pending_action) = 0;
+            id(view_mode) = 0;
+          }
+          if (!active || id(view_mode) == 4) {
+            id(view_mode) = 0;
+            id(hold_start) = 0;
+            id(pending_action) = 0;
+          }
+          if (active || preparing) {
+            id(finish_kind) = 0;
+            id(finish_ms) = 0;
+            id(removed_ack) = false;
+          }
+          if (active || preparing || s == "error") {
+            id(finish_timer).stop();
+            id(wake_timer).stop();
+            id(full_light) = true;
+          } else if (done && (id(finish_kind) != (s == "complete" ? 1 : 2))) {
+            id(finish_kind) = s == "complete" ? 1 : 2;
+            id(removed_ack) = false;
+            id(finish_ms) = millis();
+            id(full_light) = true;
+            id(wake_timer).stop();
+            id(finish_timer).execute();
+          } else {
+            id(full_light) = id(finish_timer).is_running();
+          }
       - if:
           condition:
-            lambda: |-
-              const std::string &x = id(printer_state).state;
-
-              return
-                x == "printing" ||
-                x == "paused" ||
-                x == "preparing";
-
+            lambda: return id(full_light);
           then:
-            - lambda: |-
-                id(print_removed_acknowledged) = false;
-
-      # Any genuine state update cancels an existing
-      # cancelled-state timer.
-      - script.stop: cancelled_status_timeout
-
-
-      # Main status text + color
-
-      - lvgl.label.update:
-          id: printer_state_label
-
-          text: !lambda |-
-            const std::string &x = id(printer_state).state;
-
-            if (x == "printing")
-              return std::string("Printing");
-
-            if (x == "paused")
-              return std::string("Paused");
-
-            if (x == "complete") {
-
-              if (id(print_removed_acknowledged))
-                return std::string("Printer Ready");
-
-              return std::string("Print Complete");
-            }
-
-            if (x == "preparing")
-              return std::string("Preparing");
-
-            if (x == "cancelled")
-              return std::string("Cancelled");
-
-            if (x == "error")
-              return std::string("Error");
-
-            if (x == "ready")
-              return std::string("Printer Ready");
-
-            if (x == "offline")
-              return std::string("Offline");
-
-            if (x.empty() || x == "unknown")
-              return std::string("Unknown");
-
-            return x;
-
-          text_color: !lambda |-
-            const std::string &x = id(printer_state).state;
-
-            if (x == "printing")
-              return lv_color_hex(0x00D000);
-
-            if (x == "paused")
-              return lv_color_hex(0xFFC000);
-
-            if (x == "complete")
-              return lv_color_hex(0x00D000);
-
-            if (x == "preparing")
-              return lv_color_hex(0xFFC000);
-
-            if (x == "error")
-              return lv_color_hex(0xFF0000);
-
-            if (x == "cancelled")
-              return lv_color_hex(0x404040);
-
-            if (x == "ready")
-              return lv_color_hex(0x00D000);
-
-            if (x == "offline")
-              return lv_color_hex(0x404040);
-
-            return lv_color_hex(0xFFFFFF);
-
-
-      # Cancelled -> ready timer
-
-      - if:
-          condition:
-            lambda: |-
-              return id(printer_state).state == "cancelled";
-
-          then:
-            - script.execute: cancelled_status_timeout
-
-
-      # Print information visibility
-
-      - if:
-          condition:
-            lambda: |-
-              const std::string &x = id(printer_state).state;
-              return x == "printing" || x == "paused";
-
-          then:
-            - lvgl.widget.show:
-                id: progress_bar
-
-            - lvgl.widget.show:
-                id: progress_label
-
-            - lvgl.widget.show:
-                id: time_left_title
-
-            - lvgl.widget.show:
-                id: time_left_label
-
-            # Only show the thumbnail once the current job's
-            # image has successfully downloaded.
-            - if:
-                condition:
-                  lambda: |-
-                    return id(thumbnail_ready);
-
-                then:
-                  - lvgl.widget.show:
-                      id: thumbnail_widget
-
-                else:
-                  - lvgl.widget.hide:
-                      id: thumbnail_widget
-
-          else:
-            - lvgl.widget.hide:
-                id: progress_bar
-
-            - lvgl.widget.hide:
-                id: progress_label
-
-            - lvgl.widget.hide:
-                id: time_left_title
-
-            - lvgl.widget.hide:
-                id: time_left_label
-
-            - lvgl.widget.hide:
-                id: thumbnail_widget
-
-
-      # Main page action button
-      #
-      #   printing / paused:  CONTROL
-      #   complete:           PRINT REMOVED
-      #   everything else:    none
-
-      - if:
-          condition:
-            lambda: |-
-              return id(printer_state).state == "complete" &&
-                     !id(print_removed_acknowledged);
-
-          then:
-            - lvgl.widget.hide:
-                id: control_page_button
-
-            - lvgl.widget.show:
-                id: print_removed_button
-
+            - light.turn_on: {id: backlight, brightness: 100%}
           else:
             - if:
                 condition:
-                  lambda: |-
-                    const std::string &x = id(printer_state).state;
-                    return x == "printing" || x == "paused";
-
+                  not:
+                    script.is_running: wake_timer
                 then:
-                  - lvgl.widget.hide:
-                      id: print_removed_button
+                  - light.turn_on: {id: backlight, brightness: 25%}
+      - script.execute: redraw
 
-                  - lvgl.widget.show:
-                      id: control_page_button
-
-                else:
-                  - lvgl.widget.hide:
-                      id: print_removed_button
-
-                  - lvgl.widget.hide:
-                      id: control_page_button
-
-
-      # Print control button visibility
-
-      - if:
-          condition:
-            lambda: |-
-              return id(printer_state).state == "printing";
-
-          then:
-            - lvgl.widget.show:
-                id: pause_print_button
-
-            - lvgl.widget.hide:
-                id: resume_print_button
-
-            - lvgl.widget.show:
-                id: stop_print_button
-
-      - if:
-          condition:
-            lambda: |-
-              return id(printer_state).state == "paused";
-
-          then:
-            - lvgl.widget.hide:
-                id: pause_print_button
-
-            - lvgl.widget.show:
-                id: resume_print_button
-
-            - lvgl.widget.show:
-                id: stop_print_button
-
-      - if:
-          condition:
-            lambda: |-
-              const std::string &x = id(printer_state).state;
-              return x != "printing" && x != "paused";
-
-          then:
-            - lvgl.widget.hide:
-                id: pause_print_button
-
-            - lvgl.widget.hide:
-                id: resume_print_button
-
-            - lvgl.widget.hide:
-                id: stop_print_button
-
-
-  # -------------------------------------------------------
-  # PRINT PROGRESS (0-100)
-  # -------------------------------------------------------
-
-  - id: ui_set_progress
+  - id: navigate
     mode: restart
     parameters:
-      value: float
-
+      destination: int
     then:
-      - lvgl.bar.update:
-          id: progress_bar
+      - lambda: |-
+          if (id(wake_only) || !id(state_fresh)) return;
+          id(view_mode) = destination;
+          id(hold_start) = 0;
+      - script.execute: redraw
+      - delay: 2min
+      - lambda: |-
+          if (id(view_mode) >= 2 && id(view_mode) <= 4) {
+            id(view_mode) = 0;
+            id(hold_start) = 0;
+            id(redraw).execute();
+          }
 
-          value: !lambda |-
-            if (isnan(value))
-              return 0;
-
-            if (value < 0)
-              return 0;
-
-            if (value > 100)
-              return 100;
-
-            return value;
-
-      - lvgl.label.update:
-          id: progress_label
-
-          text: !lambda |-
-            if (isnan(value))
-              return std::string("--%");
-
-            char buf[12];
-
-            snprintf(buf, sizeof(buf), "%.0f%%", value);
-
-            return std::string(buf);
-
-
-  # -------------------------------------------------------
-  # PRINT TIME LEFT (minutes)
-  # -------------------------------------------------------
-
-  - id: ui_set_time_left
+  # 1 = pause, 2 = resume, 3 = cancel. No retries and no emergency stop.
+  - id: request_action
     mode: restart
     parameters:
-      minutes: float
-
+      cmd: int
     then:
-      - lvgl.label.update:
-          id: time_left_label
+      - if:
+          condition:
+            lambda: |-
+              const auto &s = id(print_state).state;
+              if (!${enable_controls | lower} || !api::global_api_server->is_connected(true) ||
+                  !id(state_fresh) || id(wake_only) || id(view_mode) != 4 ||
+                  id(pending_action) != 0) return false;
+              return (cmd == 1 && s == "printing") || (cmd == 2 && s == "paused") ||
+                     (cmd == 3 && (s == "printing" || s == "paused"));
+          then:
+            - lambda: |-
+                id(view_mode) = 5;
+                id(pending_action) = cmd;
+            - script.execute: redraw
+            - homeassistant.action:
+                action: button.press
+                data:
+                  entity_id: !lambda |-
+                    if (cmd == 1) return std::string("${pause_entity}");
+                    if (cmd == 2) return std::string("${resume_entity}");
+                    return std::string("${stop_entity}");
+            - delay: 12s
+            - lambda: |-
+                if (id(pending_action) == cmd && id(view_mode) == 5) {
+                  id(pending_action) = 0;
+                  id(view_mode) = 6;
+                  id(redraw).execute();
+                }
 
-          text: !lambda |-
-            if (isnan(minutes) || minutes <= 0)
-              return std::string("--");
-
-            int total_minutes = (int) round(minutes);
-
-            int hours = total_minutes / 60;
-            int mins = total_minutes % 60;
-
+  - id: redraw
+    mode: restart
+    then:
+      - lambda: |-
+          auto label = [](lv_obj_t *obj, const std::string &s) {
+            if (s != lv_label_get_text(obj)) lv_label_set_text(obj, s.c_str());
+          };
+          auto color = [](lv_obj_t *obj, uint32_t hex, lv_part_t part = LV_PART_MAIN) {
+            auto c = lv_color_hex(hex);
+            if (!lv_color_eq(lv_obj_get_style_text_color(obj, part), c))
+              lv_obj_set_style_text_color(obj, c, part);
+          };
+          auto num = [](float n) -> std::string {
+            if (!std::isfinite(n)) return "--";
+            return std::to_string((int) lroundf(n));
+          };
+          auto duration = [](float minutes) -> std::string {
+            if (!std::isfinite(minutes) || minutes < 0) return "--";
+            if (minutes < 1) return "<1m";
+            int m = lroundf(minutes);
             char buf[24];
+            if (m >= 60) snprintf(buf, sizeof(buf), "%dh %02dm", m / 60, m % 60);
+            else snprintf(buf, sizeof(buf), "%dm", m);
+            return buf;
+          };
+          auto clock_text = [](ESPTime t) -> std::string {
+            if (!t.is_valid()) return "";
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%d:%02d %s", (t.hour + 11) % 12 + 1,
+                     t.minute, t.hour < 12 ? "AM" : "PM");
+            return buf;
+          };
+          auto temps = [&](float value, float target) -> std::string {
+            const std::string units = "${targets_in_fahrenheit | lower}";
+            if (units == "true" ||
+                (units == "auto" && id(target_units).state == "°F")) target = (target - 32.0f) / 1.8f;
+            return num(value) + " / " + num(target) + "°C";
+          };
+          const uint32_t mint = 0x4AEFB6, amber = 0xFFC35B, grey = 0xACBCCB;
+          const auto clock = id(ha_clock).now();
+          const std::string s = id(state_fresh) ? id(print_state).state : "unknown";
+          const bool paused = s == "paused", active = s == "printing" || paused;
+          const int view = id(view_mode);
+          const uint32_t tone = paused ? amber : mint;
+          const float p = id(progress_pct).state;
+          const bool known = std::isfinite(p);
+          const int pct = known ? std::clamp((int) lroundf(p), 0, 100) : 0;
+          const std::string percent = known ? std::to_string(pct) + "%" : "--%";
+          const float minutes = id(remaining_minutes).state;
+          const bool eta = std::isfinite(minutes) && minutes > 0;
+          const std::string time_left = duration(minutes);
+          const std::string elapsed = duration(${elapsed_minutes});
+          const bool overview = active && view == 0;
+          lv_obj_set_hidden(id(summary_panel), !overview);
+          lv_obj_set_hidden(id(distance_panel), !active || view != 1);
+          lv_obj_set_hidden(id(job_panel), !active || view != 2);
+          lv_obj_set_hidden(id(temp_panel), !active || view != 3);
+          lv_obj_set_hidden(id(control_panel), !active || view != 4);
+          lv_obj_set_hidden(id(notice_panel), active && view < 5);
+          label(id(badge), active ? (paused ? "Paused" : "Printing") : clock_text(clock));
+          color(id(badge), active ? tone : grey);
+          lv_obj_set_hidden(id(status_dot), !active);
+          if (active && !lv_color_eq(lv_obj_get_style_bg_color(id(status_dot), LV_PART_MAIN), lv_color_hex(tone)))
+            lv_obj_set_style_bg_color(id(status_dot), lv_color_hex(tone), LV_PART_MAIN);
 
-            if (hours > 0)
-              snprintf(buf, sizeof(buf), "%dh %02dm", hours, mins);
-            else
-              snprintf(buf, sizeof(buf), "%dm", mins);
+          if (overview) {
+            label(id(metric_title), eta || elapsed == "--" ? "TIME LEFT" : "PRINT TIME");
+            const auto &digits = eta ? time_left : elapsed;
+            // Avoid clipping when an estimate reaches 100 hours.
+            auto *face = digits.size() > 7 ? id(heading) : id(time_digits);
+            if (lv_obj_get_style_text_font(id(time_value), LV_PART_MAIN) != face->get_lv_font())
+              lv_obj_set_style_text_font(id(time_value), face->get_lv_font(), LV_PART_MAIN);
+            label(id(time_value), digits);
+            std::string end = "ETA unavailable";
+            if (paused) end = "ETA on resume";
+            else if (eta && clock.is_valid())
+              end = "Ends " + clock_text(ESPTime::from_epoch_local(clock.timestamp + (time_t)(minutes*60)));
+            label(id(eta_label), end);
+            label(id(ring_pct), percent);
+            lv_arc_set_value(id(ring), pct);
+            if (!lv_color_eq(lv_obj_get_style_arc_color(id(ring), LV_PART_INDICATOR), lv_color_hex(tone)))
+              lv_obj_set_style_arc_color(id(ring), lv_color_hex(tone), LV_PART_INDICATOR);
+            lv_obj_set_hidden(id(cover), !id(thumb_ready));
+            lv_obj_set_hidden(id(no_cover), id(thumb_ready));
+            label(id(no_cover), "Layer\n" + num(id(layer_no).state));
+            lv_obj_set_hidden(id(manage_btn), !${enable_controls | lower});
+          } else if (active && view == 1) {
+            label(id(big_pct), percent);
+            label(id(big_time), eta ? time_left + " left" : "ETA unavailable");
+            lv_bar_set_value(id(big_bar), pct, LV_ANIM_OFF);
+            if (!lv_color_eq(lv_obj_get_style_bg_color(id(big_bar), LV_PART_INDICATOR), lv_color_hex(tone)))
+              lv_obj_set_style_bg_color(id(big_bar), lv_color_hex(tone), LV_PART_INDICATOR);
+          } else if (active && (view == 2 || view == 4)) {
+            std::string filename = id(print_file).state;
+            filename.erase(0, filename.rfind('/') + 1);
+            if (filename.size() >= 6 && filename.compare(filename.size()-6, 6, ".gcode") == 0)
+              filename.resize(filename.size()-6);
+            if (filename.empty() || filename == "unknown" || filename == "unavailable") filename = "Current print";
+            if (view == 2) {
+              label(id(job_name), filename);
+              label(id(layer_value), num(id(layer_no).state) + " / " + num(id(layer_total).state));
+              label(id(elapsed_value), ${detail_value});
+              label(id(bed_value), temps(id(bed_actual).state, id(bed_target).state));
+              label(id(chamber_value), ${detail_temperature});
+            } else {
+              label(id(control_job), filename);
+              label(id(control_info), percent + (eta ? "   /   " + time_left + " left" : ""));
+              label(id(toggle_label), paused ? "Resume" : "Pause");
+              label(id(toggle_icon), paused ? LV_SYMBOL_PLAY : LV_SYMBOL_PAUSE);
+              auto bg = lv_color_hex(paused ? mint : amber);
+              if (!lv_color_eq(lv_obj_get_style_bg_color(id(toggle_btn), LV_PART_MAIN), bg))
+                lv_obj_set_style_bg_color(id(toggle_btn), bg, LV_PART_MAIN);
+              if (!id(hold_start)) lv_bar_set_value(id(hold_bar), 0, LV_ANIM_OFF);
+            }
+          } else if (active && view == 3) {
+            label(id(tool0), temps(id(t0_actual).state, id(t0_target).state));
+            label(id(tool1), ${four_tools | lower} ? temps(id(extra_tools)[0], id(extra_tools)[1])
+                                                : temps(id(bed_actual).state, id(bed_target).state));
+            lv_obj_set_hidden(id(tool_name2), !${four_tools | lower});
+            if (${four_tools | lower}) label(id(tool2), temps(id(extra_tools)[2], id(extra_tools)[3]));
+            lv_obj_set_hidden(id(tool_name3), !${four_tools | lower});
+            if (${four_tools | lower}) label(id(tool3), temps(id(extra_tools)[4], id(extra_tools)[5]));
+          } else {
+            std::string title = "No printer data", body = "Waiting for Home Assistant", button;
+            uint32_t tint = grey;
+            const bool ready = s == "standby" || s == "ready" || s == "idle";
+            if (active && view == 5) {
+              title = id(pending_action) == 1 ? "Pausing..." : id(pending_action) == 2 ? "Resuming..." : "Stopping...";
+              body = "Waiting for the printer";
+              tint = amber;
+            } else if (active && view == 6) {
+              title = "No confirmation";
+              body = "Check the printer before\ntrying again.";
+              button = "Back to status";
+              tint = amber;
+            } else if ((ready || s == "complete" || s == "cancelled") &&
+                       id(finish_kind) && !id(removed_ack)) {
+              const bool cancelled = id(finish_kind) == 2;
+              title = cancelled ? "Print cancelled" : "Print complete";
+              body = "Bed " + num(id(bed_actual).state) + "°C";
+              if (cancelled) body += "\nCheck for parts on the bed.";
+              else if (id(finish_ms)) {
+                uint32_t age = (millis() - id(finish_ms)) / 60000UL;
+                body += age ? "\nFinished " + duration(age) + " ago" : "\nJust finished";
+              }
+              button = cancelled ? "Bed cleared" : "Print removed";
+              tint = cancelled ? amber : mint;
+            } else if (ready || s == "complete" || s == "cancelled") {
+              title = "Printer ready";
+              body = "Waiting for the next print";
+              tint = mint;
+            } else if (s == "starting" || s == "preparing") {
+              title = "Preparing";
+              body = "Bed " + temps(id(bed_actual).state, id(bed_target).state);
+              tint = amber;
+            } else if (s == "error") {
+              title = "Print error";
+              body = "Check the printer for details.";
+              tint = 0xFF776E;
+            } else if (s == "offline" || s == "unavailable") {
+              title = "Printer unavailable";
+              body = "Check the printer connection.";
+            } else if (id(state_fresh)) {
+              body = s == "unknown" || s.empty() ? "Waiting for printer" : s;
+            }
+            label(id(message_title), title);
+            color(id(message_title), tint);
+            label(id(message_body), body);
+            lv_obj_set_hidden(id(message_btn), button.empty());
+            label(id(message_action), button);
+          }
 
-            return std::string(buf);
 
-
-# =========================================================
-# LVGL PAGES
-# =========================================================
-
+# All panels share a fixed header. Children are positioned relative to y=42.
 lvgl:
+  style_definitions:
+    - id: panel_style
+      text_color: 0xF8FBFF
+      width: 320
+      height: 198
+      bg_color: 0x070C11
+      bg_opa: COVER
+      radius: 0
+      border_width: 0
+      pad_all: 0
+    - id: key_style
+      bg_color: 0x1B2631
+      bg_opa: COVER
+      text_color: 0xF8FBFF
+      text_font: normal_text
+      height: 44
+      radius: 8
+      pad_all: 0
+      border_width: 0
+      shadow_width: 0
 
   pages:
-
-    # =====================================================
-    # MAIN PAGE
-    # =====================================================
-
-    - id: main_page
-
-      bg_color: 0x000000
+    - id: dashboard
+      bg_color: 0x070C11
       bg_opa: COVER
-
+      text_font: normal_text
+      text_color: 0xF8FBFF
+      scrollable: false
       widgets:
-
-        # Printer title
-        - label:
-            align: TOP_LEFT
-            x: 12
-            y: 8
-
-            text: "${printer_title}"
-
-            text_color: 0x404040
-            text_font: font_small
-
-        # Printer status
-        - label:
-            id: printer_state_label
-
-            align: TOP_LEFT
-            x: 12
-            y: 34
-
-            text: "Loading..."
-
-            text_color: 0xFFFFFF
-            text_font: font_medium
-
-        # Print thumbnail
-        - image:
-            id: thumbnail_widget
-
-            src: thumbnail_image
-
-            align: TOP_RIGHT
-            x: -8
-            y: 38
-
-            hidden: true
-
-        # Progress bar
-        - bar:
-            id: progress_bar
-
-            align: TOP_LEFT
-            x: 12
-            y: 82
-
-            width: 178
-            height: 12
-
-            min_value: 0
-            max_value: 100
-            value: 0
-
-            bg_color: 0x404040
+        - label: {align: LEFT_MID, x: 13, y: -99, text: "${printer_title}"}
+        - obj:
+            id: status_dot
+            align: RIGHT_MID
+            x: -83
+            y: -99
+            width: 8
+            height: 8
+            radius: 4
+            border_width: 0
+            pad_all: 0
             bg_opa: COVER
-            radius: 3
-
-            indicator:
-              bg_color: 0x001FFF
-              bg_opa: COVER
-              radius: 3
-
+            bg_color: 0x4AEFB6
             hidden: true
-
-        # Progress percentage
-        - label:
-            id: progress_label
-
-            align: TOP_LEFT
-            x: 12
-            y: 102
-
-            text: "--%"
-
-            text_color: 0x001FFF
-            text_font: font_medium
-
-            hidden: true
-
-        # Time left title
-        - label:
-            id: time_left_title
-
-            align: TOP_LEFT
-            x: 12
-            y: 145
-
-            text: "TIME LEFT"
-
-            text_color: 0x404040
-            text_font: font_small
-
-            hidden: true
-
-        # Time left value
-        - label:
-            id: time_left_label
-
-            align: TOP_LEFT
-            x: 12
-            y: 166
-
-            text: "--"
-
-            text_color: 0xFFFFFF
-            text_font: font_large
-
-            hidden: true
-
-        # Control button
-        - button:
-            id: control_page_button
-
-            align: BOTTOM_RIGHT
-            x: -8
-            y: -8
-
-            width: 88
-            height: 32
-
-            bg_color: 0x202020
+        - label: {id: badge, align: RIGHT_MID, x: -13, y: -99, text: ""}
+        - obj:
+            x: 0
+            y: 41
+            width: 320
+            height: 1
+            border_width: 0
+            radius: 0
+            bg_color: 0x26323D
             bg_opa: COVER
 
-            border_width: 1
-            border_color: 0x404040
-
-            radius: 5
-
+        - obj:
+            id: summary_panel
+            styles: panel_style
+            y: 42
+            scrollable: false
             hidden: true
-
-            on_click:
-              then:
-                - script.execute: control_page_timeout
-
-                - lvgl.page.show:
-                    id: control_page
-                    animation: MOVE_LEFT
-                    time: 200ms
-
             widgets:
-              - label:
-                  align: CENTER
-                  text: "CONTROL"
-                  text_color: 0xFFFFFF
-                  text_font: font_small
+              - label: {id: metric_title, x: 14, y: 19, text: "TIME LEFT", text_color: 0xACBCCB, text_font: small_text, text_letter_space: 1}
+              - label: {id: time_value, x: 13, y: 36, text: "--", width: 172, long_mode: CLIP, text_font: time_digits, text_letter_space: -2}
+              - label: {id: eta_label, x: 14, y: 99, text: ""}
+              - arc:
+                  id: ring
+                  x: 185
+                  y: 11
+                  width: 122
+                  height: 122
+                  start_angle: 135
+                  end_angle: 45
+                  adjustable: false
+                  value: 0
+                  pad_all: 0
+                  arc_width: 8
+                  arc_color: 0x26323D
+                  indicator:
+                    arc_width: 8
+                    arc_color: 0x4AEFB6
+              - label: {id: no_cover, x: 209, y: 40, width: 74, text_align: CENTER, text: "Layer\n--", text_color: 0xACBCCB}
+              - image: {id: cover, src: thumbnail, align: TOP_MID, x: 86, y: 26, hidden: true}
+              - label: {id: ring_pct, align: TOP_MID, x: 86, y: 106, text: "--%", text_font: heading}
+              # A single transparent target covers the timer and thumbnail.
+              - obj:
+                  width: 320
+                  height: 140
+                  bg_opa: TRANSP
+                  border_width: 0
+                  radius: 0
+                  scrollable: false
+                  on_click:
+                    - lambda: if (!id(wake_only)) id(navigate).execute(1);
+              - button:
+                  styles: key_style
+                  x: 11
+                  y: 143
+                  width: ${144 if enable_controls | lower == 'true' else 298}
+                  on_click:
+                    - lambda: if (!id(wake_only)) id(navigate).execute(2);
+                  widgets:
+                    - label: {align: CENTER, x: -33, text_font: montserrat_16, text: "\uF00B", text_color: 0xACBCCB}
+                    - label: {align: CENTER, x: 12, text: "Details"}
+              - button:
+                  id: manage_btn
+                  styles: key_style
+                  x: 164
+                  y: 143
+                  width: 145
+                  bg_color: 0x203731
+                  text_color: 0xA0F9D8
+                  on_click:
+                    - lambda: if (!id(wake_only) && ${enable_controls | lower}) id(navigate).execute(4);
+                  widgets:
+                    - label: {align: CENTER, x: -38, text_font: montserrat_16, text: "\uF013"}
+                    - label: {align: CENTER, x: 12, text: "Controls"}
 
-        # Print removed button
-        - button:
-            id: print_removed_button
-
-            align: BOTTOM_RIGHT
-            x: -8
-            y: -8
-
-            width: 120
-            height: 32
-
-            bg_color: 0x202020
-            bg_opa: COVER
-
-            border_width: 1
-            border_color: 0x00D000
-
-            radius: 5
-
+        - obj:
+            id: distance_panel
+            styles: panel_style
+            y: 42
+            scrollable: false
             hidden: true
-
             on_click:
-              then:
-                - lambda: |-
-                    id(print_removed_acknowledged) = true;
-
-                - lvgl.label.update:
-                    id: printer_state_label
-                    text: "Printer Ready"
-                    text_color: 0x00D000
-
-                - lvgl.widget.hide:
-                    id: print_removed_button
-
-                - lvgl.widget.hide:
-                    id: control_page_button
-
+              - lambda: id(navigate).execute(0);
             widgets:
-              - label:
-                  align: CENTER
-                  text: "PRINT REMOVED"
-                  text_color: 0xFFFFFF
-                  text_font: font_small
+              - label: {id: big_pct, align: TOP_MID, y: 6, text_font: large_digits, text: "--%"}
+              - label: {id: big_time, align: TOP_MID, y: 117, text_font: heading, text: ""}
+              - bar:
+                  id: big_bar
+                  x: 14
+                  y: 168
+                  width: 292
+                  height: 9
+                  bg_color: 0x26323D
+                  bg_opa: COVER
+                  indicator: {bg_color: 0x4AEFB6, bg_opa: COVER}
 
-
-    # =====================================================
-    # CONTROL PAGE
-    # =====================================================
-
-    - id: control_page
-
-      bg_color: 0x000000
-      bg_opa: COVER
-
-      widgets:
-
-        - label:
-            align: TOP_MID
-            y: 15
-
-            text: "PRINT CONTROL"
-
-            text_color: 0x404040
-            text_font: font_small
-
-        # Pause
-        - button:
-            id: pause_print_button
-
-            align: TOP_MID
-            y: 55
-
-            width: 180
-            height: 55
-
-            bg_color: 0xFFC000
-            bg_opa: COVER
-
-            radius: 6
-
+        - obj:
+            id: job_panel
+            styles: panel_style
+            y: 42
+            scrollable: false
             hidden: true
-
-            on_click:
-              then:
-                - homeassistant.action:
-                    action: button.press
-                    data:
-                      entity_id: ${pause_entity}
-
-                - script.execute: control_action_return
-
             widgets:
-              - label:
-                  align: CENTER
-                  text: "PAUSE"
-                  text_color: 0x000000
-                  text_font: font_medium
+              - label: {id: job_name, x: 14, y: 6, width: 292, long_mode: DOT, text: "Current print"}
+              - label: {x: 14, y: 35, text: "Layer", text_color: 0xACBCCB}
+              - label: {x: 14, y: 60, text: "${detail_time}", text_color: 0xACBCCB}
+              - label: {x: 14, y: 85, text: "Bed", text_color: 0xACBCCB}
+              - label: {x: 14, y: 110, text: "${detail_temp}", text_color: 0xACBCCB}
+              - label: {id: layer_value, align: TOP_RIGHT, x: -14, y: 35, text: ""}
+              - label: {id: elapsed_value, align: TOP_RIGHT, x: -14, y: 60, text: ""}
+              - label: {id: bed_value, align: TOP_RIGHT, x: -14, y: 85, text: ""}
+              - label: {id: chamber_value, align: TOP_RIGHT, x: -14, y: 110, text: ""}
+              - button:
+                  styles: key_style
+                  x: 11
+                  y: 143
+                  width: 144
+                  on_click:
+                    - lambda: id(navigate).execute(0);
+                  widgets:
+                    - label: {align: CENTER, text: "Back"}
+              - button:
+                  styles: key_style
+                  x: 164
+                  y: 143
+                  width: 145
+                  on_click:
+                    - lambda: id(navigate).execute(3);
+                  widgets:
+                    - label: {align: CENTER, text: "${'Nozzles' if four_tools else 'Temperatures'}"}
 
-        # Continue / resume
-        - button:
-            id: resume_print_button
-
-            align: TOP_MID
-            y: 55
-
-            width: 180
-            height: 55
-
-            bg_color: 0x00D000
-            bg_opa: COVER
-
-            radius: 6
-
+        - obj:
+            id: temp_panel
+            styles: panel_style
+            y: 42
+            scrollable: false
             hidden: true
-
-            on_click:
-              then:
-                - homeassistant.action:
-                    action: button.press
-                    data:
-                      entity_id: ${resume_entity}
-
-                - script.execute: control_action_return
-
             widgets:
-              - label:
-                  align: CENTER
-                  text: "CONTINUE"
-                  text_color: 0x000000
-                  text_font: font_medium
+              - label: {x: 14, y: 6, text: "${'Nozzles' if four_tools else 'Temperatures'}"}
+              - label: {align: TOP_RIGHT, x: -14, y: 6, text: "Actual / Target"}
+              - label: {x: 14, y: 35, text: "${'Tool 1' if four_tools else 'Nozzle'}", text_color: 0xACBCCB}
+              - label: {x: 14, y: 60, text: "${'Tool 2' if four_tools else 'Bed'}", text_color: 0xACBCCB}
+              - label: {id: tool_name2, x: 14, y: 85, text: "Tool 3", text_color: 0xACBCCB}
+              - label: {id: tool_name3, x: 14, y: 110, text: "Tool 4", text_color: 0xACBCCB}
+              - label: {id: tool0, align: TOP_RIGHT, x: -14, y: 35, text: ""}
+              - label: {id: tool1, align: TOP_RIGHT, x: -14, y: 60, text: ""}
+              - label: {id: tool2, align: TOP_RIGHT, x: -14, y: 85, text: ""}
+              - label: {id: tool3, align: TOP_RIGHT, x: -14, y: 110, text: ""}
+              - button:
+                  styles: key_style
+                  x: 11
+                  y: 143
+                  width: 298
+                  on_click:
+                    - lambda: id(navigate).execute(2);
+                  widgets:
+                    - label: {align: CENTER, text: "Back to details"}
 
-        # Stop
-        - button:
-            id: stop_print_button
-
-            align: TOP_MID
-            y: 125
-
-            width: 180
-            height: 55
-
-            bg_color: 0xFF0000
-            bg_opa: COVER
-
-            radius: 6
-
+        - obj:
+            id: control_panel
+            styles: panel_style
+            y: 42
+            scrollable: false
             hidden: true
-
-            on_click:
-              then:
-                - script.execute: control_page_timeout
-
-                - lvgl.page.show:
-                    id: stop_confirm_page
-                    animation: MOVE_LEFT
-                    time: 200ms
-
             widgets:
-              - label:
-                  align: CENTER
-                  text: "STOP"
-                  text_color: 0xFFFFFF
-                  text_font: font_medium
+              - label: {id: control_job, x: 11, y: 6, width: 298, long_mode: DOT, text: ""}
+              - label: {id: control_info, x: 11, y: 27, text: "", text_font: small_text, text_color: 0xACBCCB}
+              - button:
+                  id: toggle_btn
+                  styles: key_style
+                  x: 11
+                  y: 49
+                  width: 144
+                  height: 84
+                  text_color: 0x16120C
+                  bg_color: 0xFFC35B
+                  on_click:
+                    - lambda: |-
+                        id(request_action).execute(id(print_state).state == "paused" ? 2 : 1);
+                  widgets:
+                    - label: {id: toggle_icon, align: CENTER, y: -14, text_font: montserrat_16, text: "\uF04C"}
+                    - label: {id: toggle_label, align: CENTER, y: 13, text: "Pause"}
+              - button:
+                  id: stop_btn
+                  styles: key_style
+                  x: 164
+                  y: 49
+                  width: 145
+                  height: 84
+                  bg_color: 0x391E23
+                  text_color: 0xFF9D96
+                  on_press:
+                    - lambda: |-
+                        if (id(view_mode) == 4 && !id(wake_only)) id(hold_start) = millis();
+                  on_pressing:
+                    - lambda: |-
+                        if (!id(hold_start) || id(view_mode) != 4) return;
+                        if (point.x < 0 || point.x >= 145 || point.y < 0 || point.y >= 84) {
+                          id(hold_start) = 0;
+                          lv_bar_set_value(id(hold_bar), 0, LV_ANIM_OFF);
+                          return;
+                        }
+                        const uint32_t ms = millis() - id(hold_start);
+                        lv_bar_set_value(id(hold_bar), ms >= 1300 ? 100 : ms / 13, LV_ANIM_OFF);
+                        if (ms >= 1300) {
+                          id(hold_start) = 0;
+                          id(request_action).execute(3);
+                        }
+                  on_release:
+                    - lambda: |-
+                        id(hold_start) = 0;
+                        lv_bar_set_value(id(hold_bar), 0, LV_ANIM_OFF);
+                  on_press_lost:
+                    - lambda: |-
+                        id(hold_start) = 0;
+                        lv_bar_set_value(id(hold_bar), 0, LV_ANIM_OFF);
+                  widgets:
+                    - label: {align: CENTER, y: -14, text_font: montserrat_16, text: "\uF04D"}
+                    - label: {align: CENTER, y: 13, text: "Hold to stop"}
+                    - bar:
+                        id: hold_bar
+                        align: BOTTOM_MID
+                        width: 132
+                        height: 6
+                        clickable: false
+                        bg_opa: TRANSP
+                        indicator: {bg_color: 0xFF776E, bg_opa: COVER}
+              - button:
+                  styles: key_style
+                  x: 11
+                  y: 143
+                  width: 298
+                  on_click:
+                    - lambda: id(navigate).execute(0);
+                  widgets:
+                    - label: {align: CENTER, text: "Back"}
 
-        # Back
-        - button:
-            id: back_to_main_button
-
-            align: BOTTOM_LEFT
-            x: 8
-            y: -8
-
-            width: 72
-            height: 32
-
-            bg_color: 0x202020
-            bg_opa: COVER
-
-            border_width: 1
-            border_color: 0x404040
-
-            radius: 5
-
-            on_click:
-              then:
-                - script.stop: control_page_timeout
-
-                - lvgl.page.show:
-                    id: main_page
-                    animation: MOVE_RIGHT
-                    time: 200ms
-
+        - obj:
+            id: notice_panel
+            styles: panel_style
+            y: 42
+            scrollable: false
             widgets:
-              - label:
-                  align: CENTER
-                  text: "BACK"
-                  text_color: 0xFFFFFF
-                  text_font: font_small
-
-
-    # =====================================================
-    # STOP CONFIRMATION PAGE
-    # =====================================================
-
-    - id: stop_confirm_page
-
-      bg_color: 0x000000
-      bg_opa: COVER
-
-      widgets:
-
-        - label:
-            align: TOP_MID
-            y: 28
-
-            text: "STOP PRINT?"
-
-            text_color: 0xFF0000
-            text_font: font_large
-
-        - label:
-            align: TOP_MID
-            y: 70
-
-            text: "This will cancel the print."
-
-            text_color: 0x404040
-            text_font: font_small
-
-        # Confirm stop
-        - button:
-            id: confirm_stop_button
-
-            align: TOP_MID
-            y: 110
-
-            width: 200
-            height: 52
-
-            bg_color: 0xFF0000
-            bg_opa: COVER
-
-            radius: 6
-
-            on_click:
-              then:
-                - homeassistant.action:
-                    action: button.press
-                    data:
-                      entity_id: ${stop_entity}
-
-                - script.execute: control_action_return
-
-            widgets:
-              - label:
-                  align: CENTER
-                  text: "YES - STOP PRINT"
-                  text_color: 0xFFFFFF
-                  text_font: font_medium
-
-        # Never mind
-        - button:
-            id: cancel_stop_button
-
-            align: BOTTOM_MID
-            y: -18
-
-            width: 150
-            height: 38
-
-            bg_color: 0x202020
-            bg_opa: COVER
-
-            border_width: 1
-            border_color: 0x404040
-
-            radius: 5
-
-            on_click:
-              then:
-                - script.execute: control_page_timeout
-
-                - lvgl.page.show:
-                    id: control_page
-                    animation: MOVE_RIGHT
-                    time: 200ms
-
-            widgets:
-              - label:
-                  align: CENTER
-                  text: "NEVER MIND"
-                  text_color: 0xFFFFFF
-                  text_font: font_small
+              - label: {id: message_title, align: TOP_MID, y: 30, text: "Connecting...", text_font: heading}
+              - label: {id: message_body, align: TOP_MID, y: 73, width: 300, text_align: CENTER, text: "Waiting for Home Assistant", text_color: 0xACBCCB}
+              - button:
+                  id: message_btn
+                  styles: key_style
+                  x: 11
+                  y: 143
+                  width: 298
+                  bg_color: 0x4AEFB6
+                  text_color: 0x092018
+                  hidden: true
+                  on_click:
+                    - lambda: |-
+                        if (id(wake_only)) return;
+                        if (id(view_mode) == 6) id(navigate).execute(0);
+                        else id(acknowledge).execute();
+                  widgets:
+                    - label: {id: message_action, align: CENTER, text: "Print removed"}

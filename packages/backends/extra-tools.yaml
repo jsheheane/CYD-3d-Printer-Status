@@ -1,0 +1,32 @@
+# Additional nozzle readings for the four-tool Snapmaker.
+sensor:
+  - platform: homeassistant
+    id: extra_reading_0
+    entity_id: sensor.${entity_prefix}_extruder1_temperature
+    on_value:
+      - lambda: id(extra_tools)[0] = x;
+  - platform: homeassistant
+    id: extra_reading_1
+    entity_id: number.${entity_prefix}_extruder1_target
+    on_value:
+      - lambda: id(extra_tools)[1] = x;
+  - platform: homeassistant
+    id: extra_reading_2
+    entity_id: sensor.${entity_prefix}_extruder2_temperature
+    on_value:
+      - lambda: id(extra_tools)[2] = x;
+  - platform: homeassistant
+    id: extra_reading_3
+    entity_id: number.${entity_prefix}_extruder2_target
+    on_value:
+      - lambda: id(extra_tools)[3] = x;
+  - platform: homeassistant
+    id: extra_reading_4
+    entity_id: sensor.${entity_prefix}_extruder3_temperature
+    on_value:
+      - lambda: id(extra_tools)[4] = x;
+  - platform: homeassistant
+    id: extra_reading_5
+    entity_id: number.${entity_prefix}_extruder3_target
+    on_value:
+      - lambda: id(extra_tools)[5] = x;

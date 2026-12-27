@@ -16,21 +16,23 @@ Any Klipper/Moonraker printer should work with the Moonraker device file. Any pr
 
 ## What it shows
 
-- Printer state: Printing, Paused, Preparing, Print Complete, Cancelled, Error, Printer Ready, Offline, Unknown (no data from Home Assistant). A cancelled print returns to "Printer Ready" after 30 minutes.
-- Progress bar, percent and time left.
-- The current job's thumbnail.
-- Printer control: a control page with Pause, Resume and Stop (Stop asks for confirmation). This only works after you allow the display to perform Home Assistant actions (setup step 8).
-- A PRINT REMOVED button after a print completes, to acknowledge the bed is clear.
+- **Overview** shows time left, estimated finish, a progress ring and the job thumbnail. The current layer takes the thumbnail's place if there is no image.
+- **Distance view** shows a large percentage and progress bar. Tap the timer or thumbnail to switch to it. Tap again to go back.
+- **Details** shows the job name, layer count and bed temperature. Moonraker also shows elapsed time and chamber temperature. Bambu shows remaining time and nozzle temperature. Tap **Nozzles** on the U1 for all four tools, or **Temperatures** on a single-nozzle printer.
+- **Controls** lets you pause or resume with a tap. Hold **Stop** for 1.3 seconds to cancel. The display waits up to 12 seconds for the printer state to change. If it gets no confirmation, check the printer before trying again. Commands require Home Assistant permission (step 8).
+- **Print removed** and **Bed cleared** dismiss completion and cancellation notices. They only change the display. A cancelled job stays on screen until acknowledged or a new job starts.
 
-| Status | Print control | Stop confirmation |
+| Overview | Distance | Controls |
 |---|---|---|
-| ![Status screen](images/photo-status.jpg) | ![Print control page](images/photo-control.jpg) | ![Stop confirmation](images/photo-stop-confirm.jpg) |
+| ![Overview](images/overview.png) | ![Distance](images/distance.png) | ![Controls](images/controls.png) |
+
+Screen previews use sample data. The photos of the assembled stand show the earlier interface.
 
 Backlight behavior:
 
 - 100% while printing, paused or preparing.
 - 100% while the printer reports an error, so it gets noticed.
-- 100% for 6 hours after a print completes or is cancelled, then 25%.
+- 100% for 6 hours after a print completes or is cancelled, then 25%. Acknowledging the notice dims the display after 30 seconds.
 - 25% when idle. Touching the screen wakes it to 100% for 15 minutes.
 
 ## Hardware
@@ -52,6 +54,7 @@ packages/
   backends/
     moonraker.yaml    Moonraker printers
     bambulab.yaml     Bambu printers via ha-bambulab
+    extra-tools.yaml  additional U1 nozzles, included by moonraker.yaml
 case/                 printable case (STEP)
 images/               photos and renders
 secrets.yaml.example  template for your secrets.yaml
@@ -61,12 +64,18 @@ Device files pull the packages straight from this repository with `github://` re
 
 ```yaml
 packages:
-  ui: github://jsheheane/CYD-3d-Printer-Status/packages/ui.yaml@v1.1.0
+  ui: github://jsheheane/CYD-3d-Printer-Status/packages/ui.yaml@v1.2.0
 ```
 
-To update, change `@v1.1.0` to a newer tag on all four lines and install again. Your ESPHome host needs internet access to download the packages.
+## Updating from v1.1.0
 
-Validated with ESPHome 2026.9.1.
+1. Save a copy of each device file. Keep the device name, network settings, API key and entity overrides.
+2. Change `@v1.1.0` to `@v1.2.0` on all four package lines. On the Snapmaker U1, also add `four_tools: true` under `substitutions:` for the other three nozzles and the cavity temperature sensor.
+3. Validate, then choose **Install → Wirelessly**. Check one screen before updating the others. To roll back, restore the saved file and install again.
+
+For later updates, change all four tags together and check the release notes for new options. Publishing a release leaves installed displays unchanged. Builds need access to GitHub and Google Fonts.
+
+Build target: ESPHome 2026.12.2 with LVGL 9. The clock uses Home Assistant time.
 
 ## Already running ESPHome?
 
@@ -171,12 +180,16 @@ Optional overrides. Add these under `substitutions:` only if needed:
 | Substitution | Default | When to change |
 |---|---|---|
 | `touch_x_min`, `touch_x_max`, `touch_y_min`, `touch_y_max` | `323`, `3754`, `232`, `3724` | Touches land in the wrong place |
+| `enable_controls` | `"true"` | Set to `"false"` for a read-only display |
+| `four_tools` | `false` | Set to `true` on the U1 (already set in its example) |
+| `targets_in_fahrenheit` | `auto` | Reads the bed target's unit for all targets. Use `"true"` for Fahrenheit or `"false"` for Celsius if the unit is missing. Actual temperature sensors should report Celsius |
 | `display_rotation` | `180` | The image is upside down |
 
 If an entity does not follow the `<prefix>` pattern, override it with its full entity ID:
 
 | Moonraker substitution | Default entity |
 |---|---|
+| `chamber_entity` | `sensor.<prefix>_chamber_temp` or `sensor.<prefix>_cavity_temp` with four tools |
 | `state_entity` | `sensor.<prefix>_current_print_state` |
 | `filename_entity` | `sensor.<prefix>_filename` |
 | `progress_entity` | `sensor.<prefix>_progress` |
@@ -187,6 +200,7 @@ If an entity does not follow the `<prefix>` pattern, override it with its full e
 
 | Bambu substitution | Default entity |
 |---|---|
+| `filename_entity` | `sensor.<prefix>_task_name` |
 | `status_entity` | `sensor.<prefix>_print_status` |
 | `error_entity` | `binary_sensor.<prefix>_print_error` |
 | `cover_entity` | `image.<prefix>_cover_image` |
@@ -228,7 +242,7 @@ After the first install, updates go over Wi-Fi: click **Install** and choose **W
 
 | Symptom | Check |
 |---|---|
-| Screen shows "Unknown" | `entity_prefix` (step 2). Open the display's logs in the ESPHome dashboard for entity errors |
+| Screen shows "No printer data" | `entity_prefix` (step 2). Open the display's logs in the ESPHome dashboard for entity errors |
 | Progress shows, no thumbnail (Moonraker) | Slicer thumbnail size (step 6), `moonraker_url` |
 | No thumbnail (Bambu) | `ha_base_url` is the local `http://` address, cover image entity enabled |
 | Buttons do nothing | Home Assistant actions allowed (step 8) |
