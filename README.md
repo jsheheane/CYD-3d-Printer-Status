@@ -20,7 +20,7 @@ Any Klipper/Moonraker printer should work with the Moonraker device file. Any pr
 - **Distance view** shows a large percentage and progress bar. Tap the timer or thumbnail to switch to it. Tap again to go back.
 - **Details** shows the job name, layer count and bed temperature. Moonraker also shows elapsed time and chamber temperature. Bambu shows remaining time and nozzle temperature. Tap **Nozzles** on the U1 for all four tools, or **Temperatures** on a single-nozzle printer.
 - **Controls** lets you pause or resume with a tap. Hold **Stop** for 1.3 seconds to cancel. The display waits up to 12 seconds for the printer state to change. If it gets no confirmation, check the printer before trying again. Commands require Home Assistant permission (step 8).
-- **Print removed** and **Bed cleared** dismiss completion and cancellation notices. They only change the display. A cancelled job stays on screen until acknowledged or a new job starts.
+- **Print removed** and **Bed cleared** dismiss completion and cancellation notices. By default these acknowledgements stay on the display. You can also sync **Print removed** with Home Assistant (see below). A cancelled job stays on screen until acknowledged or a new job starts.
 
 | Overview | Distance | Controls |
 |---|---|---|
@@ -51,6 +51,7 @@ packages/
   base.yaml           ESP32, Wi-Fi, API, OTA
   hardware/           CYD pins, display, touch, backlight
   ui.yaml             screens, backlight policy, state logic
+  removal.yaml        optional Home Assistant acknowledgement sync
   backends/
     moonraker.yaml    Moonraker printers
     bambulab.yaml     Bambu printers via ha-bambulab
@@ -64,18 +65,32 @@ Device files pull the packages straight from this repository with `github://` re
 
 ```yaml
 packages:
-  ui: github://jsheheane/CYD-3d-Printer-Status/packages/ui.yaml@v1.2.0
+  ui: github://jsheheane/CYD-3d-Printer-Status/packages/ui.yaml@v1.3.0
 ```
 
-## Updating from v1.1.0
+## Updating to v1.3.0
 
 1. Save a copy of each device file. Keep the device name, network settings, API key and entity overrides.
-2. Change `@v1.1.0` to `@v1.2.0` on all four package lines. On the Snapmaker U1, also add `four_tools: true` under `substitutions:` for the other three nozzles and the cavity temperature sensor.
+2. Change `@v1.1.0` or `@v1.2.0` to `@v1.3.0` on all four package lines. On the Snapmaker U1, also add `four_tools: true` under `substitutions:` for the other three nozzles and the cavity temperature sensor.
 3. Validate, then choose **Install → Wirelessly**. Check one screen before updating the others. To roll back, restore the saved file and install again.
 
 For later updates, change all four tags together and check the release notes for new options. Publishing a release leaves installed displays unchanged. Builds need access to GitHub and Google Fonts.
 
 Build target: ESPHome 2026.12.2 with LVGL 9. The clock uses Home Assistant time.
+
+## Optional Print removed sync
+
+Leave `removal_key` unset for local acknowledgement. With sync enabled, remove the part from the bed, then tap **Print removed** on the CYD or your Home Assistant dashboard. Both can now show **Printer Ready** until the next job. This is a manual acknowledgement. It does not sense the bed, start a print or change the printer state.
+
+Sync requires your own Home Assistant entities and dashboard. For example, `removal_key: example` under `substitutions:` uses the following contract. Use a different key for each printer.
+
+| Home Assistant entity | Purpose |
+|---|---|
+| `input_boolean.printer_example_print_removed` | Shared acknowledgement. Reset it when the next job starts preparing, printing or pausing. |
+| `sensor.printer_example_dashboard` | Reports `complete` while the printer reports completion. Exposes `source_changed` and `filename_changed` as the ISO timestamps of the printer state and filename entities' last changes. |
+| `script.printer_example_command` | Accepts `command: removed`, `expected_source_changed` and `expected_filename_changed`. Check the current job is complete and both timestamps still match before turning on the helper. Reject stale requests. |
+
+Allow Home Assistant actions for the display (step 8). This permission is also needed for acknowledgement sync if printer controls are hidden. Have your dashboard send the same guarded request and show the ready state only after confirmation. The CYD waits for the helper to turn on. If the request times out, check the helper, script and permissions before trying again. It does not queue taps for replay after a disconnect. If the printer has already returned to standby, the button only clears the local notice. **Bed cleared** on cancelled prints also remains local.
 
 ## Already running ESPHome?
 
@@ -180,7 +195,7 @@ Optional overrides. Add these under `substitutions:` only if needed:
 | Substitution | Default | When to change |
 |---|---|---|
 | `touch_x_min`, `touch_x_max`, `touch_y_min`, `touch_y_max` | `323`, `3754`, `232`, `3724` | Touches land in the wrong place |
-| `enable_controls` | `"true"` | Set to `"false"` for a read-only display |
+| `enable_controls` | `"true"` | Set to `"false"` to hide Pause, Resume and Stop |
 | `four_tools` | `false` | Set to `true` on the U1 (already set in its example) |
 | `targets_in_fahrenheit` | `auto` | Reads the bed target's unit for all targets. Use `"true"` for Fahrenheit or `"false"` for Celsius if the unit is missing. Actual temperature sensors should report Celsius |
 | `display_rotation` | `180` | The image is upside down |

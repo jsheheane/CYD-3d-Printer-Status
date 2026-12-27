@@ -1,0 +1,72 @@
+# Optional two-way acknowledgement for completed jobs.
+# The HA script validates both timestamps and sets the helper.
+# Never send a restored local acknowledgement back to Home Assistant.
+text_sensor:
+  - platform: homeassistant
+    id: removal_flag
+    entity_id: input_boolean.printer_${removal_key}_print_removed
+  - platform: homeassistant
+    id: removal_job
+    entity_id: sensor.printer_${removal_key}_dashboard
+  - platform: homeassistant
+    id: removal_source_changed
+    entity_id: sensor.printer_${removal_key}_dashboard
+    attribute: source_changed
+  - platform: homeassistant
+    id: removal_filename_changed
+    entity_id: sensor.printer_${removal_key}_dashboard
+    attribute: filename_changed
+
+api:
+  on_client_disconnected:
+    - lambda: |-
+        if (!api::global_api_server->is_connected(true)) {
+          id(removal_flag).publish_state("");
+          id(removal_job).publish_state("");
+          id(removal_source_changed).publish_state("");
+          id(removal_filename_changed).publish_state("");
+        }
+
+# Reconcile either arrival order on boot and after reconnecting.
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (!id(state_fresh) || id(finish_kind) != 1) return;
+          const auto &s = id(print_state).state;
+          if (s != "complete" && s != "standby" && s != "idle" && s != "ready") return;
+          if (id(removal_flag).state == "on" && !id(removed_ack)) {
+            id(apply_removal).execute();
+          } else if (s == "complete" && id(removal_flag).state == "off" && id(removed_ack)) {
+            id(removed_ack) = false;
+            id(redraw).execute();
+          }
+
+script:
+  - id: request_removal
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (id(wake_only) || !id(state_fresh) || id(finish_kind) != 1 ||
+                  id(removed_ack) || !api::global_api_server->is_connected(true)) return false;
+              if (id(print_state).state != "complete") {
+                // The printer has already returned to standby.
+                id(acknowledge).execute();
+                return false;
+              }
+              return id(removal_job).state == "complete" && id(removal_flag).state == "off" &&
+                     id(removal_source_changed).state.size() >= 19 &&
+                     id(removal_filename_changed).state.size() >= 19;
+          then:
+            - homeassistant.action:
+                action: script.printer_${removal_key}_command
+                data:
+                  command: removed
+                  expected_source_changed: !lambda return id(removal_source_changed).state;
+                  expected_filename_changed: !lambda return id(removal_filename_changed).state;
+            - wait_until:
+                condition:
+                  lambda: return id(removal_flag).state != "off" || id(print_state).state != "complete";
+                timeout: 8s

@@ -4,6 +4,11 @@ substitutions:
   four_tools: false
   targets_in_fahrenheit: auto
 
+packages:
+  removal_sync: !include
+    file: removal.yaml
+    condition: ${(removal_key | default('')) != ''}
+
 time:
   - platform: homeassistant
     id: ha_clock
@@ -127,18 +132,23 @@ script:
                      (id(print_state).state == "complete" || id(print_state).state == "cancelled" ||
                       id(print_state).state == "standby" || id(print_state).state == "idle" || id(print_state).state == "ready");
           then:
-            - script.stop: finish_timer
-            - script.stop: wake_timer
-            - lambda: |-
-                id(removed_ack) = true;
-                id(full_light) = false;
-            - script.execute: redraw
-            - delay: 30s
-            - if:
-                condition:
-                  lambda: return !id(full_light) && !id(wake_timer).is_running();
-                then:
-                  - light.turn_on: {id: backlight, brightness: 25%}
+            - script.execute: apply_removal
+
+  - id: apply_removal
+    mode: restart
+    then:
+      - script.stop: finish_timer
+      - script.stop: wake_timer
+      - lambda: |-
+          id(removed_ack) = true;
+          id(full_light) = false;
+      - script.execute: redraw
+      - delay: 30s
+      - if:
+          condition:
+            lambda: return !id(full_light) && !id(wake_timer).is_running();
+          then:
+            - light.turn_on: {id: backlight, brightness: 25%}
 
   - id: sync_state
     mode: restart
@@ -397,6 +407,8 @@ script:
                 body += age ? "\nFinished " + duration(age) + " ago" : "\nJust finished";
               }
               button = cancelled ? "Bed cleared" : "Print removed";
+              if (!cancelled && (${'id(request_removal).is_running()' if removal_key | default('') else 'false'}))
+                button = "Confirming...";
               tint = cancelled ? amber : mint;
             } else if (ready || s == "complete" || s == "cancelled") {
               title = "Printer ready";
@@ -726,6 +738,8 @@ lvgl:
                     - lambda: |-
                         if (id(wake_only)) return;
                         if (id(view_mode) == 6) id(navigate).execute(0);
+                        else if (id(finish_kind) == 1)
+                          id(${'request_removal' if removal_key | default('') else 'acknowledge'}).execute();
                         else id(acknowledge).execute();
                   widgets:
                     - label: {id: message_action, align: CENTER, text: "Print removed"}
